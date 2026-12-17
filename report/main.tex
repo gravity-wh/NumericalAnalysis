@@ -1,0 +1,596 @@
+% !TeX program = xelatex
+\documentclass[11pt,a4paper]{ctexart}
+\usepackage{geometry}
+\geometry{left=2.3cm,right=2.3cm,top=2.4cm,bottom=2.4cm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{listings}
+\hypersetup{colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black}
+\lstset{basicstyle=\ttfamily\small,frame=single,breaklines=true,columns=fullflexible,numbers=left,numberstyle=\tiny}
+\captionsetup{font=small,labelsep=quad}
+\setlength{\parskip}{0.25em}
+\linespread{1.25}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small 数值分析课程项目}
+\fancyhead[R]{\small k班\,g组}
+\fancyfoot[C]{\small \thepage}
+\newcommand{\ud}{\mathrm{d}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+
+\title{\vspace{-1.2em}\textbf{电路仿真中 MNA 方程组的混合精度 LU 求解：误差、代价与适用边界}\\[0.3em]
+\large ——数值分析课程项目全链条报告}
+\author{k班\,g组\\[0.2em]\small 成员：A（组长）、B、C、D、E、F \quad（提交前替换为姓名与学号）}
+\date{2026 年 12 月}
+
+\begin{document}
+\maketitle
+\vspace{-2.2em}
+
+\begin{abstract}
+\noindent 电路仿真中的改进节点分析（MNA）在每个 Newton 迭代都要解一个稀疏线性方程组，LU 分解的 $O(n^3)$ 运算与因子存储是主要开销之一。本文以 RC 梯形网络为模型问题，围绕“$\mathrm{FP32}$ 因子分解 $+\mathrm{FP64}$ 残差迭代精化（IR）能否在给定精度下替代 $\mathrm{FP64}$ LU”这一实际工程问题，完成建模、离散、算法、误差分析、数值验证与结论的完整链条。模型矩阵是三对角对称正定矩阵，其条件数满足解析式 $\kappa_2(G)=\cot^2\frac{\pi}{4n+2}$，并可通过电阻的几何梯度 $\rho$ 在 $6.7\times10^3$ 到 $2.4\times10^{11}$ 范围内连续调节。我们以高精度任意精度解为参照，系统比较了 $\mathrm{FP64}$ LU、纯 $\mathrm{FP32}$ LU 与三种迭代精化策略，并补充了经典迭代法、CG、瞬态 ODE 时间离散、数值积分与数值微分的验证。主要结果是：在归一化电压误差不超过 $10^{-6}$、相对残差不超过 $10^{-12}$ 的双重判据下，$\kappa$ 感知容限的 $\mathrm{FP32}$ LU$+$IR 在全部 46 个算例上达标，前向误差中位数 $9.0\times10^{-13}$，最多 2 步修正；仅以残差 $10^{-12}$ 为停止条件时，在 $\kappa\ge 6.6\times10^6$ 的算例上前向误差可达 $1.05\times10^{-6}$，说明停止判据必须与条件数联动。稠密 SPD 压力测试给出失效边界：$\kappa=10^8$ 时 IR 仍收敛（14 步，误差 $3.1\times10^{-7}$），$\kappa=10^9$ 时迭代矩阵谱半径升到 2.15，误差发散到 $10^{12}$ 量级，而此时残差仍只有 $10^{-9}$ 量级，再次表明“小残差”不等于“小误差”。瞬态与积分实验分别验证了 Backward Euler、Crank--Nicolson、RK4 的 1/2/4 阶精度、复合梯形/Simpson/4 点 Gauss 的 2/4/机器精度表现，以及 $\mathrm{FP32}$ LU$+$IR 将波形误差从 $7.2\times10^{-7}$ 降到 $10^{-17}$ 量级。结果支持三条工程规则：只降分解精度、残差与修正必须全精度、停止容限与收敛性必须用 $\kappa$ 和迭代矩阵谱半径动态判定。
+\end{abstract}
+
+\noindent\textbf{关键词：} 改进节点分析；线性方程组；LU 分解；混合精度；迭代精化；条件数；误差分析；数值积分
+
+\section{来源与背景}
+
+\subsection{问题来源}
+课程项目要求“从自身专业方向出发，做一次全链条实际问题数值求解”，并给出评分构成：报告 10 页以上、数值方法、可运行程序与数据、结果与误差分析、6--8 分钟讲解视频、问题与背景、规范与分工。我们的专业方向是集成电路设计与电路仿真。SPICE 类仿真器在直流、瞬态和噪声分析中反复求解改进节点分析（MNA）方程
+\begin{equation}
+A(x)\,x=b(x),\qquad x\in\mathbb{R}^{n},
+\end{equation}
+其中 $A$ 是电导、电容与支路约束装配出的稀疏矩阵。Newton--Raphson 每步重新线性化并重新分解 $A$；稠密分解的代价为 $O(n^3)$，稀疏分解的代价取决于填充（fill-in）。在先进工艺下，电路矩阵的条件数常达到 $10^{10}$--$10^{15}$ 的量级，且因子存储占用大量带宽。用 $\mathrm{FP32}$ 存放因子可以把存储与带宽减半，但会引入 $u_{32}=2^{-24}\approx 5.96\times10^{-8}$ 的舍入水平；怎样在低精度分解之上仍然得到 $\mathrm{FP64}$ 精度的解，是电路仿真加速中的核心数值问题。
+
+我们已有的两个开源仓库为本题提供了直接动机：\texttt{LUspice} 实现了面向 SPICE 的稀疏 LU 混合精度求解器，提出“$\mathrm{FP32}$ 因子存储 + $\mathrm{FP64}$ 主元 + $\mathrm{FP64}$ 残差 IR”的路线，并报告 $\mathrm{FP32}$ 因子使存储最多减半、三角求解约 $1.3\times$ 加速，以及“精度靠残差而不是靠因子精度”；\texttt{Mixed\_ngspice} 则在 BSIM4 器件求值层使用 $\mathrm{FP32}$ 结构存储与关键路径双精度混合，报告了 DC 精度与瞬态速度的权衡。本文不重复这些大规模工程实测，而是抽取其数值核心，建立一个可手算、可复现、可严格做误差分析的模型问题，回答：\emph{在什么条件下，低精度 LU 加迭代精化可以替代双精度 LU？判据应当怎么定？误差从哪里来？}
+
+\subsection{全链条路线}
+本文按“来源与背景 $\to$ 假设与方程 $\to$ 取值与来源 $\to$ 量化判据 $\to$ 验证与比较 $\to$ 回答原问题”组织：
+\begin{enumerate}[leftmargin=2em,itemsep=1pt]
+\item 由 RC 梯形网络的物理定律建立节点方程，得到三对角 SPD 矩阵 $G$；
+\item 对 DC 与瞬态分别给出方程、离散格式与算法（LU、IR、Jacobi、GS、CG、BE、CN、RK4）；
+\item 说明参数取值、归一化方式、精度单位与数据来源；
+\item 给出残差、前向误差、谱半径、收敛阶、积分误差五类量化判据；
+\item 用高精度参照解与数值实验逐项验证，给出拟合斜率、误差表与失效边界；
+\item 回答原问题，给出可操作的设计规则、适用边界与局限。
+\end{enumerate}
+
+\section{假设与方程}
+
+\subsection{RC 梯形网络与节点方程}
+考虑 $n$ 个未知节点的 RC 梯形网络：节点 $0$ 为源端（固定电位 $0$），节点 $i-1$ 与 $i$ 之间接电阻 $r_i$（$i=1,\dots,n$），节点 $i$ 对地接电容 $C_i=C$。令电导 $g_i=1/r_i$。由 KCL，节点电压向量 $v=(v_1,\dots,v_n)^T$ 满足
+\begin{equation}
+Gv=b,
+\end{equation}
+其中 $G$ 为三对角对称正定矩阵
+\begin{equation}
+G_{ii}=g_i+g_{i+1}\ (i<n),\quad G_{nn}=g_n,\qquad
+G_{i,i+1}=G_{i+1,i}=-g_{i+1}.
+\label{eq:G}
+\end{equation}
+时间相关的情形计入电容电流，得到线性 ODE 系统
+\begin{equation}
+C\frac{\ud v}{\ud t}+Gv=b(t),\qquad v(0)=v_0,
+\label{eq:ode}
+\end{equation}
+其中 $C=C_\ell I$ 为对角电容矩阵。当电容相等时记为标量 $C$，本文取 $C=1$。
+
+模型的关键性质是：取 $r_i=R$ 均匀时，$G$ 的特征值有闭式
+\begin{equation}
+\lambda_k=\frac1R\left(2-2\cos\frac{(2k-1)\pi}{2n+1}\right),\quad k=1,\dots,n,
+\label{eq:eigen}
+\end{equation}
+从而
+\begin{equation}
+\kappa_2(G)=\frac{\lambda_{\max}}{\lambda_{\min}}=\cot^2\frac{\pi}{4n+2}\sim\frac{4}{\pi^2}n^2 .
+\label{eq:kappa}
+\end{equation}
+取几何渐变电阻
+\begin{equation}
+r_i=R\rho^{i-1},\qquad i=1,\dots,n,\quad \rho\ge 1,
+\label{eq:rho}
+\end{equation}
+则 $\kappa_2(G)$ 随 $\rho$ 与 $n$ 迅速增大，可用来模拟实际电路中因器件尺寸、寄生电阻差异造成的病态性。均匀情形还给出解析解：若电流源 $I$ 注入末端节点 $n$，则
+\begin{equation}
+v_i=iRI,\qquad i=1,\dots,n,
+\label{eq:dc_exact}
+\end{equation}
+这给 DC 计算提供了不依赖任何数值求解器的精确参照。
+
+\subsection{瞬态时间离散}
+记 $h$ 为时间步长，$v^k\approx v(t_k)$，$b^{k+1}=b(t_{k+1})$。本文比较三种格式：
+\begin{align}
+\text{Backward Euler (BE):}\quad & \left(G+\frac{C}{h}I\right)v^{k+1}=\frac{C}{h}v^k+b^{k+1},\label{eq:be}\\
+\text{Crank--Nicolson (CN):}\quad & \left(G+\frac{2C}{h}I\right)v^{k+1}=\left(\frac{2C}{h}I-G\right)v^k+b^k+b^{k+1},\label{eq:cn}\\
+\text{RK4:}\quad & v^{k+1}=v^k+\frac h6(k_1+2k_2+2k_3+k_4),\quad v'=-C^{-1}Gv+C^{-1}b.\label{eq:rk4}
+\end{align}
+BE 与 CN 都是隐式格式，每步需要解一次线性方程组；在实际仿真中刚度矩阵在固定步长下不变，可只分解一次并复用。这与 MNA 求解的工程语境一致。以矩阵指数表示，精确解为
+\begin{equation}
+v(t)=v_\infty-e^{-C^{-1}Gt}\,v_\infty,\qquad v_\infty=G^{-1}b,
+\end{equation}
+数值实验中用对称特征分解计算 $e^{-C^{-1}Gt}$，作为时间离散误差的参照。
+
+\subsection{混合精度 LU 与迭代精化}
+设 $\widehat L\widehat U=P A+E$ 是以 $\mathrm{FP32}$（工作精度 $u_{32}$）做带部分主元 LU 分解得到的因子。算法 1 给出迭代精化（IR）：
+\begin{enumerate}[leftmargin=2em,itemsep=1pt]
+\item 以 $x_0=M^{-1}b$ 初始化，$M=\widehat L\widehat U$，其中三角回代利用 $\mathrm{FP32}$ 存贮的因子、$\mathrm{FP64}$ 累加；
+\item 计算残差 $r_k=b-Ax_k$（$\mathrm{FP64}$）；
+\item 修正 $d_k=M^{-1}r_k$（因子为 $\mathrm{FP32}$ 值，工作精度 $\mathrm{FP64}$）；
+\item $x_{k+1}=x_k+d_k$，若相对残差满足容限或达到最大步数则停止。
+\end{enumerate}
+误差满足
+\begin{equation}
+e_{k+1}=(I-M^{-1}A)e_k=T e_k,\qquad e_k=(T)^k e_0,
+\end{equation}
+故收敛的必要充分条件是迭代矩阵谱半径 $\rho(T)<1$。若 $\rho(T)<1$，误差以至少每步 $\rho(T)$ 的因子下降；实际停止条件常写成
+\begin{equation}
+\frac{\norm{b-Ax_k}_\infty}{\norm{A}_\infty\norm{x_k}_\infty+\norm{b}_\infty}\le \tau .
+\label{eq:rescrit}
+\end{equation}
+经典舍入误差分析给出：LU 分解的残差水平约为 $c\,u\,|L||U|$，前向误差上界约 $\kappa(A)\rho_n u$，其中 $\rho_n$ 为主元增长因子。由于
+\begin{equation}
+\norm{x-x_k}\ \lesssim\ \kappa(A)\,\tau,
+\label{eq:err_bound}
+\end{equation}
+仅用 $\tau=10^{-12}$ 的残差容限时，在 $\kappa\ge10^6$ 的矩阵上就可能留下 $10^{-6}$ 量级的前向误差。因此本文引入 $\kappa$ 感知容限
+\begin{equation}
+\tau_{\rm eff}=\min\left\{10^{-12},\ \frac{\varepsilon_{\rm fwd}}{\kappa_2}\right\},\qquad \varepsilon_{\rm fwd}=10^{-6},
+\label{eq:kaware}
+\end{equation}
+并同时把“残差达标”和“前向误差达标”作为成功判据。该式把线性代数误差界与项目判据直接联系起来，是后文阈值与实验设计的核心。
+
+作为对照，纯 $\mathrm{FP32}$ LU 只做第 1 步的 $x_0$，不再修正；$\mathrm{FP64}$ LU 则提供双精度基准。注意 $G$ 是三对角 SPD，带部分主元 LU 的增长因子 $\rho_n$ 数值上为 1（无主元放大），这是该模型相对一般非对称矩阵“温和”的原因，也是后文稠密随机压力测试必须另行设计的原因。
+
+\subsection{经典迭代法与特征值估计}
+为比较直接法与迭代法，记 $A=D+L+U$（对角、严格下三角、严格上三角），定义
+\begin{equation}
+T_J=-D^{-1}(L+U),\qquad T_{GS}=-(D+L)^{-1}U,
+\qquad \rho_{GS}=\rho_J^2\ \text{（一致次序）},
+\end{equation}
+Jacobi 与 Gauss--Seidel 达到容差所需的迭代次数分别约为 $\log\tau/\log\rho_J$ 与 $\log\tau/\log\rho_{GS}$。CG 的误差估计为
+\begin{equation}
+\frac{\norm{x-x_k}_A}{\norm{x-x_0}_A}\le 2\left(\frac{\sqrt\kappa-1}{\sqrt\kappa+1}\right)^k .
+\end{equation}
+为求 $\lambda_{\max}$ 与 $\lambda_{\min}$，本文实现幂法与反幂法（每次迭代做 Rayleigh 商并用 $\norm{x}_2$ 归一化），用与解析式 \eqref{eq:eigen} 的偏差验证特征值算法的正确性。这样特征值计算既作为 $\kappa$ 的来源，也作为迭代法收敛率的理论输入。
+
+\subsection{数值积分与数值微分}
+瞬态解的一个工程导出量是电荷/能量型积分，如 $Q=\int_0^T v_n(t)\,\ud t$。本文用三种求积规则：
+\begin{align}
+\text{复合梯形:}\quad & T_h=\frac h2\left[f_0+2\sum_{i=1}^{m-1}f_i+f_m\right],\quad \text{误差 }O(h^2),\\
+\text{复合 Simpson:}\quad & S_h=\frac h3\left[f_0+4\sum_{i\ \text{odd}}f_i+2\sum_{i\ \text{even}}f_i+f_m\right],\quad \text{误差 }O(h^4),\\
+\text{复合 4 点 Gauss--Legendre:}\quad & \int_a^{a+h}f=\frac h2\sum_{j=1}^{4}w_jf\!\left(a+\frac h2+\frac h2\xi_j\right),
+\end{align}
+其中 $\xi_j,w_j$ 为 $[-1,1]$ 上的 4 点 Gauss 节点与权重；对光滑被积函数，其局部误差为 $O(h^9)$，整体由舍入误差主导。数值微分比较向前与中心差分：
+\begin{equation}
+D^+_hf(t)=\frac{f(t+h)-f(t)}h,\qquad D^0_hf(t)=\frac{f(t+h)-f(t-h)}{2h},
+\end{equation}
+理论上误差分别为 $O(h)$ 与 $O(h^2)$。实验取 $f(t)=v_n(t)$（由精确特征分解给出），这样可以把“时间离散误差”和“积分/微分格式误差”分离，避免前文瞬态格式误差污染求积阶数。
+
+\section{取值与来源}
+\label{sec:params}
+全部计算在 \texttt{Python 3.12}、\texttt{NumPy 2.4.4}、\texttt{SciPy 1.18.0} 上完成，BLAS/LAPACK 为系统自带实现，CPU 为 20 核 x86\_64。部分结果使用 \texttt{mpmath 1.2.1} 以 60--80 位十进制精度计算参照解：DC 扫描用三对角 Thomas 算法（避免任何双精度污染），稠密压力测试用高精度 LU。主要参数与来源见表~\ref{tab:params}。
+
+\begin{table}[H]
+\centering\small
+\caption{模型参数、取值与来源}
+\label{tab:params}
+\begin{tabular}{p{2.4cm}p{4.6cm}p{6.7cm}}
+\toprule
+参数 & 取值 & 来源与说明\\
+\midrule
+电阻 $R$ & $1\,\Omega$（无量纲归一） & 电路参数作归一化，便于比较；所有电压以最大节点电压归一为 $1$ V\\
+电阻梯度 $\rho$ & $1.00$--$1.45$，步长 $0.01$（46 例） & 式 \eqref{eq:rho}；用于在 $6.7\times10^3$--$2.4\times10^{11}$ 范围调节 $\kappa$，对应实际电路病态矩阵的量级\\
+节点数 $n$ & DC：64；特征值：8--256；瞬态：48；稠密压力：40 & 小规模模型便于高精度参照；规模扫描用于验证 $O(n^2)$ 的条件数增长\\
+激励 $b$ & $b_n=1$，其余 $0$；归一化后 $\norm{v}_\infty=1$ & 末端单位电流源；均匀情形解析解 \eqref{eq:dc_exact}\\
+电容 $C$ & $1$（标量，所有节点相同） & 式 \eqref{eq:ode}；瞬态 $T=2$\\
+时间步 $h$ & BE/CN/RK4：$0.1,0.05,0.025,0.0125,0.00625$；混合精度：$0.01$ & 收敛阶实验取 $T=2$；混合精度波形实验取 $h=0.01$\\
+精度单位 & $u_{64}=2^{-53}\approx1.11\times10^{-16}$，$u_{32}=2^{-24}\approx5.96\times10^{-8}$ & IEEE 754 双/单精度，round-to-nearest\\
+参照解 & 均匀解析式 \eqref{eq:dc_exact}；非均匀用 mpmath Thomas；瞬态用特征分解精确解 & 保证误差度量不受参照解精度限制\\
+代码与数据 & \texttt{code/}、\texttt{data/}、\texttt{figures/} & 本报告附录~\ref{app:files}；复现时间约 6 s\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+参数设计动机来自仓库实测：\texttt{LUspice} 报告的测试矩阵条件数跨越到 $10^{15}$ 量级，且指出“病态性判据不能用静态 $\kappa$ 阈值”，因为 $\kappa=2.8\times10^{15}$ 的 rajat22 能通过而 $\kappa=1.5\times10^{13}$ 的 OTA 却失败；\texttt{Mixed\_ngspice} 报告了 $\mathrm{FP32}$ 存储相对 $\mathrm{FP64}$ 的 DC 精度损失与速度收益。因此本文刻意让 $\kappa$ 跨越多个数量级，并在最后用稠密压力测试展示“静态 $\kappa$ 阈值”失效的数值机理（迭代矩阵谱半径才是直接判据）。
+
+\section{量化判据}
+\label{sec:criteria}
+为让“结果好不好”可以客观判定，事先给出如下判据，全部在后文逐条核对：
+\begin{table}[H]
+\centering\small
+\caption{量化判据、阈值与验证方式}
+\label{tab:criteria}
+\begin{tabular}{p{1.2cm}p{5.6cm}p{6.9cm}}
+\toprule
+编号 & 判据 & 说明与检验方式\\
+\midrule
+C1 & 相对残差 $\le 10^{-12}$ & 式 \eqref{eq:rescrit}，同时用 $\norm{A}_\infty\norm{x}_\infty+\norm{b}_\infty$ 归一，避免量纲影响\\
+C2 & 前向误差 $\norm{x-\hat x}_\infty\le 10^{-6}$ & 归一化满量程 $1$ V 下的误差；参照解为解析解或 60 位高精度解\\
+C3 & IR 收敛：$\rho(T)<1$ 且无发散 & 实测 $T=I-M^{-1}A$ 的谱半径；同时记录迭代步数与残差历史，若残差超过 $10^3$ 判为发散\\
+C4 & 收敛阶与理论一致 & 对 $\log E$--$\log h$ 做最小二乘，斜率应在理论值（1、2、4 或求积的 2、4）$\pm0.2$ 内\\
+C5 & 数值量一致性 & 数值 $\kappa_2$ 与解析式相对偏差 $<10^{-3}$；数值 $\lambda$ 与解析式偏差 $<10^{-10}$；积分参照与高精度值一致\\
+C6 & 代价可接受 & 报告 LU 分解时间比与迭代步数作为参考指标，不作为硬性通过条件（依赖机器与实现）\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent 其中 C1 与 C2 是“成功”的联合定义：只满足 C1 不算成功。下文将看到，残差判据在病态矩阵上是一个必要条件而不是充分条件。软件默认 $\mathrm{FP32}$ 乘法/加法舍入，$\mathrm{FP64}$ 残差计算与修正使用同一台机器的双精度；所有统计量均来自确定性伪随机种子（幂法/反幂法初值 seed=1，稠密矩阵 seed=3），保证复现。
+
+\section{验证与比较}
+\label{sec:results}
+本节依次给出七组实验。数据文件均在 \texttt{data/} 下，图为 \texttt{figures/} 下同名 PDF/PNG，脚本为 \texttt{code/experiments.py} 与 \texttt{code/make\_figures.py}。
+
+\subsection{特征值与条件数}
+首先验证模型矩阵的特征值性质。均匀情形下数值特征值与解析式 \eqref{eq:eigen} 的偏差小于 $10^{-14}$。表~\ref{tab:eigen} 给出规模扫描：$n$ 从 8 增到 256 时，$\kappa_2$ 从 $1.13\times10^2$ 增到 $1.07\times10^5$，双对数拟合斜率为 $1.99$，与理论 $\kappa\sim(4/\pi^2)n^2$ 吻合（图~\ref{fig:kappa}(a)）。图~\ref{fig:kappa}(b) 显示 $n=64$ 时 $G$ 的谱从 4 平滑下降到约 $6\times10^{-4}$，最大与最小特征值之比约 $6.7\times10^3$。
+
+\begin{table}[H]
+\centering\small
+\caption{均匀梯形网络的条件数与特征值（$R=1$）}
+\label{tab:eigen}
+\begin{tabular}{cccc}
+\toprule
+$n$ & $\lambda_{\min}$ & $\lambda_{\max}$ & $\kappa_2$\\
+\midrule
+8  & $3.405\times10^{-2}$ & 3.8649 & $1.135\times10^2$\\
+16 & $9.056\times10^{-3}$ & 3.9639 & $4.377\times10^2$\\
+32 & $2.336\times10^{-3}$ & 3.9907 & $1.709\times10^3$\\
+64 & $5.930\times10^{-4}$ & 3.9976 & $6.741\times10^3$\\
+128& $1.494\times10^{-4}$ & 3.9994 & $2.676\times10^4$\\
+256& $3.750\times10^{-6}$ & 3.9998 & $1.067\times10^5$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+用幂法与反幂法估计 $n=64$ 的极端特征值：幂法 4880 步得到 $\lambda_{\max}$，误差 $1.1\times10^{-9}$；反幂法 8 步得到 $\lambda_{\min}$，误差 $8.6\times10^{-17}$。反幂法之所以快，是因为它按 $|\lambda_2/\lambda_{\min}|$ 衰减（约 9 倍每步，对数后只需数步），而幂法的衰减因子为 $|\lambda_{\max}/\lambda_{n-1}|\approx(1-2/n)$，接近 1，故需要近 5000 步。这一对比说明：对于病态矩阵，直接对 $G$ 做幂迭代效率很低，实际中应使用位移或反幂迭代——这正是 $\kappa$ 估计不能“暴力幂法”的原因，也解释了为什么后文的迭代矩阵谱半径必须用专门的 $eigs$ 或全部特征值计算。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig1_kappa.pdf}
+\caption{(a) 条件数随节点数 $n$ 的增长，实线为数值 $\kappa_2$，虚线为解析式 \eqref{eq:kappa}，点线为 $n\ge32$ 区间的双对数拟合（斜率 1.99）；(b) $n=64$ 时均匀 $G$ 的特征值谱。}
+\label{fig:kappa}
+\end{figure}
+
+\subsection{混合精度 DC 扫描}
+在 $n=64$、$R=1$ 下扫描 $\rho=1.00,1.01,\dots,1.45$，得到 46 个算例，$\kappa_2$ 覆盖 $6.74\times10^3$--$2.38\times10^{11}$。图~\ref{fig:dc} 与表~\ref{tab:dc} 给出结果。纯 $\mathrm{FP64}$ LU 的前向误差都在 $1.8\times10^{-14}$ 以下，说明参照与双精度基准可信。纯 $\mathrm{FP32}$ LU 的前向误差中位数 $6.4\times10^{-7}$，最大 $6.8\times10^{-6}$，随 $\kappa$ 增大已越过 $10^{-6}$ 判据；它不可靠。
+
+仅用残差容限 $\tau=10^{-12}$ 的 IR 有一个重要现象：在 $\kappa\ge6.6\times10^6$ 的区间，它往往第一步后就因残差已低于 $10^{-12}$ 而停止，前向误差却停留在 $10^{-7}$--$1.05\times10^{-6}$ 量级。原因是式 \eqref{eq:err_bound} 中的放大因子 $\kappa$：残差 $10^{-12}$ 乘以 $\kappa=10^8$ 就可能是 $10^{-4}$ 的最坏前向误差；实际算例结构与误差分布使其落在 $10^{-7}$ 量级，但已足以违反 C2。$\kappa$ 感知容限 \eqref{eq:kaware} 令残差目标随 $\kappa$ 收紧，IR 多执行一步后前向误差中位数降到 $9.0\times10^{-13}$，最大 $1.19\times10^{-7}$（在 $\kappa=2.4\times10^{11}$ 处由双精度舍入下限主导），全部 46 例同时满足 C1 与 C2。
+
+迭代步数非常少：$\kappa$ 感知策略最多 2 步修正，残差策略在 $\kappa\ge6.6\times10^6$ 时常常只要 1 步就“达标”但前向误差未必达标。实测迭代矩阵谱半径 $\rho(T)$ 在 $10^{-6}$--$10^{-5}$ 量级（表~\ref{tab:dc} 最后列），比 $\kappa u_{32}$（最大约 $1.4\times10^4$）小 9 个数量级还多。这并非与理论矛盾：$\kappa u_{32}<1$ 只是保证 $\norm{T}<1$ 的一个保守充分条件；对一维链状 SPD 矩阵，部分主元 LU 几乎不产生增长（growth factor $=1$），舍入误差在谱上被强烈压制，真正的收敛率由 $\rho(T)$ 决定。这与中国仓库中“不能仅按 $\kappa$ 查表判定”的经验一致。
+
+\begin{table}[H]
+\centering\small
+\caption{DC 扫描的代表性结果（$n=64$，前向误差为最大节点电压归一化后的 $\norm{\hat v-v_{\rm ref}}_\infty$）}
+\label{tab:dc}
+\begin{tabular}{cccccc}
+\toprule
+$\rho$ & $\kappa_2$ & 纯 FP32 误差 & IR（$\tau=10^{-12}$）误差 & IR（$\kappa$ 感知）误差 & 步数 / $\rho(T)$\\
+\midrule
+1.00 & $6.7\times10^3$  & $3.8\times10^{-6}$ & $3.5\times10^{-11}$ & $3.5\times10^{-11}$ & 2 / $6.4\times10^{-6}$\\
+1.19 & $4.3\times10^6$  & $2.4\times10^{-7}$ & $2.6\times10^{-13}$ & $2.6\times10^{-13}$ & 2 / $2.2\times10^{-6}$\\
+1.20 & $6.6\times10^6$  & $3.6\times10^{-7}$ & $3.2\times10^{-7}$ & $1.2\times10^{-12}$ & 2 / $3.5\times10^{-6}$\\
+1.29 & $3.2\times10^8$  & $1.1\times10^{-6}$ & $1.05\times10^{-6}$ & $1.8\times10^{-12}$ & 2 / $1.8\times10^{-6}$\\
+1.30 & $4.9\times10^8$  & $1.2\times10^{-7}$ & $1.2\times10^{-7}$ & $8.7\times10^{-14}$ & 2 / $1.2\times10^{-6}$\\
+1.40 & $3.2\times10^{10}$ & $1.8\times10^{-7}$ & $1.6\times10^{-7}$ & $1.1\times10^{-13}$ & 2 / $1.4\times10^{-6}$\\
+1.45 & $2.4\times10^{11}$ & $1.1\times10^{-7}$ & $1.2\times10^{-7}$ & $1.2\times10^{-7}$ & 1 / $9.4\times10^{-7}$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+需要说明，表~\ref{tab:dc} 的“步数”对应 $\kappa$ 感知策略；残差 $10^{-12}$ 策略在表中所列高 $\kappa$ 行通常是 1 步。另一个细节是纯 $\mathrm{FP32}$ 误差随 $\kappa$ 不是单调增长（如 $\kappa=4.9\times10^8$ 比 $3.2\times10^8$ 小），这是舍入误差的随机性以及 $v$ 的分量分布共同造成的：误差上界 $\kappa u_{32}$ 是上界，不是逐例的等号。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig2_dc_error.pdf}
+\caption{(a) 四种求解方式的前向误差随 $\kappa_2$ 的变化；(b) 残差 $10^{-12}$ 策略下 IR 的相对残差历史（$\rho=1.05$--$1.22$）。}
+\label{fig:dc}
+\end{figure}
+
+\subsection{经典迭代法与 CG 的对照}
+为说明直接法/预条件视角的价值，取均匀 $n=64$、$\kappa=6.74\times10^3$，跑 Jacobi、Gauss--Seidel 与 CG 达到同一相对残差 $10^{-10}$。结果见表~\ref{tab:iter}：Jacobi 67232 步、GS 32469 步、CG 64 步。实测谱半径 $\rho_J=0.9996988$、$\rho_{GS}=0.9993977$，满足 $\rho_{GS}=\rho_J^2$，与三对角 Toeplitz 型理论一致。按 $\log(10^{-10})/\log\rho_J$ 估算的步数约 $7.6\times10^4$，实测 67232 与之同量级（差别来自初始残差与容差判据）。CG 在对 $n$ 个互异特征值的精确算术中最多 $n$ 步终止，这里恰好 64 步；但在有限精度下会损失正交性，且对更病态的矩阵步数按 $\sqrt\kappa$ 增长。对本类一维链问题，带部分主元的直接 LU 使用 $O(n)$ 非零元，实际更加省时；IR 只需 1--2 次三角回代，是比迭代法更划算的精度恢复方式。
+
+\begin{table}[H]
+\centering\small
+\caption{$n=64$ 均匀链上三种迭代方法的比较（相对残差容限 $10^{-10}$）}
+\label{tab:iter}
+\begin{tabular}{lccc}
+\toprule
+方法 & 迭代次数 & 理论/实测谱半径 & 前向误差\\
+\midrule
+Jacobi & 67232 & $0.9996988$ / $0.9996988$ & $1.30\times10^{-9}$\\
+Gauss--Seidel & 32469 & $0.9993977$ / $0.9993977$ & $2.59\times10^{-9}$\\
+CG & 64 & — & $1.42\times10^{-14}$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig3_iters_boundary.pdf}
+\caption{(a) $n=64$ 时三种迭代法的迭代次数（对数坐标）；(b) 稠密 SPD 压力测试：IR 前向误差随预设条件数的变化，叉号为未达标（虚线为 $\kappa=10^9$ 的失效边界）。}
+\label{fig:iterboundary}
+\end{figure}
+
+\subsection{稠密 SPD 压力测试与失效边界}
+一维链模型对 IR 过于“友好”（LU 无增长、谱半径极小），不能代表一般电路 MNA 矩阵（含不定、非对称、强耦合）。为考察方法的真实边界，构造 $n=40$ 的稠密 SPD 矩阵：取标准正态矩阵的正交分解 $Q$，令 $A=Q\,\mathrm{diag}(\lambda)\,Q^T$，$\lambda$ 对数等距分布在 $[1,\kappa]$，右端取随机向量并归一化，参照解用 \texttt{mpmath} 80 位高精度 LU。预设 $\kappa=10^2,10^3,\dots,10^{14}$，共 13 例，结果见图~\ref{fig:iterboundary}(b) 与表~\ref{tab:dense}。
+
+在 $\kappa\le10^8$ 的 7 例中，IR 全部满足 C1 与 C2：所需步数从 2 增至 14，前向误差从 $5.0\times10^{-13}$ 增至 $3.1\times10^{-7}$。在 $\kappa=10^9$ 处，迭代矩阵谱半径达到 2.15，迭代 40 步后残差看似只有 $2.9\times10^{-9}$，前向误差却达到 $1.6\times10^{12}$——完全发散；$\kappa=10^{11}$ 处 $\rho(T)=1.10$，误差 $1.6$；更高 $\kappa$ 同样失败。注意失败区间里残差没有超过 $10^{-8}$ 量级，这正是“残差小”与“解正确”背离的最直接证据：当矩阵病态时，残差的微小量在解空间中会被 $\kappa$ 放大，而如果迭代矩阵已经发散，残差甚至可能因为舍入与单位向量结构而保持“看起来很小”。
+
+边界在 $\kappa=10^8$--$10^9$ 之间，对应 $\kappa u_{32}\approx6$--$60$，而不是 $\kappa u_{32}=1$ 的经典保守阈值。这说明以谱半径判据 C3 为准，$\kappa u_{32}<1$ 只能作为粗略的经验门槛；工程上若要保证成功，应在分解后检查 $\rho(T)$ 或用少量 IR 步观察残差是否下降，必要时回退到 $\mathrm{FP64}$ 分解或更稳健的预条件（如 GMRES-IR、Ruiz 缩放）。
+
+\begin{table}[H]
+\centering\small
+\caption{稠密 SPD 压力测试（$n=40$，每行 13 个 $\kappa$ 的代表）}
+\label{tab:dense}
+\begin{tabular}{ccccc}
+\toprule
+预设 $\kappa_2$ & IR 步数 & 相对残差 & 前向误差 & $\rho(T)$ / 判定\\
+\midrule
+$10^2$  & 2  & $7.7\times10^{-15}$ & $5.0\times10^{-13}$ & $8.0\times10^{-7}$ / 通过\\
+$10^4$  & 2  & $4.6\times10^{-13}$ & $3.1\times10^{-9}$  & $6.9\times10^{-5}$ / 通过\\
+$10^6$  & 3  & $2.1\times10^{-13}$ & $8.7\times10^{-8}$  & $4.7\times10^{-3}$ / 通过\\
+$10^8$  & 14 & $7.1\times10^{-15}$ & $3.1\times10^{-7}$  & $3.5\times10^{-1}$ / 通过\\
+$10^9$  & 40 & $2.9\times10^{-9}$  & $1.6\times10^{12}$  & $2.15$ / 失败\\
+$10^{11}$ & 40 & $8.4\times10^{-10}$ & $1.6$              & $1.10$ / 失败\\
+$10^{14}$ & 40 & $4.7\times10^{-10}$ & $1.3$              & $1.20$ / 失败\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{瞬态 ODE 的时间离散阶}
+取 $n=48$、均匀 $R=C=1$、阶跃电流源，$T=2$。用特征分解精确解比较 BE、CN、RK4 在末时刻的最大误差，结果见表~\ref{tab:ode} 与图~\ref{fig:ode}(a)。最小步长 $h=0.00625$ 下，三种方法误差分别为 $4.9\times10^{-4}$、$3.5\times10^{-7}$、$4.0\times10^{-12}$；双对数拟合斜率分别为 $0.998$、$2.000$、$3.88$，前两者与一阶、二阶理论一致，RK4 受刚度/舍入影响略低于 4。图~\ref{fig:ode}(b) 给出末端电压波形，终值约 $1.1465$，单调上升。
+
+接着考察每步线性求解精度对瞬态波形的影响。固定 $h=0.01$，BE 时间推进 $T=2$（200 步），每步分别用纯 $\mathrm{FP32}$ LU、$\mathrm{FP32}$ LU$+$IR（3 次修正）求解。波形最大误差（相对双精度解）从纯 $\mathrm{FP32}$ 的 $7.24\times10^{-7}$ 降到 IR 的 $2.78\times10^{-17}$（达到双精度舍入底），见图~\ref{fig:transient}(a)。纯 $\mathrm{FP32}$ 的误差在 $10^{-7}$ 量级，恰好在 C2 边界附近；考虑到实际瞬态有成千上万步、误差会累积并受刚度影响，这正是为什么每一步的线性求解都应做残差修正或至少对关键节点做校核。
+
+\begin{table}[H]
+\centering\small
+\caption{瞬态 ODE 末时刻误差（$n=48$，$T=2$，归一化误差）}
+\label{tab:ode}
+\begin{tabular}{cccc}
+\toprule
+$h$ & BE & CN & RK4\\
+\midrule
+0.1     & $7.73\times10^{-3}$ & $8.88\times10^{-5}$ & $1.75\times10^{-7}$\\
+0.05    & $3.88\times10^{-3}$ & $2.22\times10^{-5}$ & $1.01\times10^{-8}$\\
+0.025   & $1.95\times10^{-3}$ & $5.55\times10^{-6}$ & $6.08\times10^{-10}$\\
+0.0125  & $9.74\times10^{-4}$ & $1.39\times10^{-6}$ & $3.89\times10^{-11}$\\
+0.00625 & $4.87\times10^{-4}$ & $3.47\times10^{-7}$ & $4.01\times10^{-12}$\\
+拟合斜率 & 0.998 & 2.000 & 3.88\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig4_ode.pdf}
+\caption{(a) BE/CN/RK4 的末时刻误差随步长的收敛；(b) 阶跃激励下末端节点电压的精确波形。}
+\label{fig:ode}
+\end{figure}
+
+\subsection{数值积分与数值微分}
+取 $v_n(t)$ 的精确表达式，在 $[0,2]$ 上用复合梯形、复合 Simpson、复合 4 点 Gauss--Legendre 计算
+\begin{equation}
+Q=\int_0^2 v_n(t)\,\ud t=1.3239335916\ldots
+\end{equation}
+结果见表~\ref{tab:quad} 与图~\ref{fig:quad}(a)。梯形误差从 $2.04\times10^{-3}$ 降到 $8.00\times10^{-6}$（步长减半四次），拟合斜率 1.999；Simpson 从 $1.67\times10^{-5}$ 降到 $2.64\times10^{-10}$，斜率 3.988；4 点 Gauss 对所有网格都停留在 $\sim10^{-12}$，说明已达到双精度舍入底，误差不再随 $h$ 下降。这与“高阶格式进入舍入主导区后不再改善”的预期一致，也说明挑选积分格式时不能只看理论阶数，还要看精度底和函数光滑性。
+
+数值微分取 $t_0=0.5$ 处的 $v_n'(t)$（由微分方程精确给出），向前与中心差分误差见表~\ref{tab:diff}，拟合斜率分别为 0.984 与 2.001，与一阶、二阶理论吻合。需要提醒：差分的绝对误差同时被截断误差和舍入误差 $O(u/h)$ 控制，步长约 $h\sim\sqrt u$ 时最优；本实验的 $h$ 尚未进入舍入区，但实际应用（如从 SPICE 波形提取 $g_m$）应使用中心差分或更高阶模板，并配合平滑。
+
+\begin{table}[H]
+\centering\small
+\caption{数值积分误差（精确波形，$T=2$，$Q_{\rm ref}=1.3239335916048276$）}
+\label{tab:quad}
+\begin{tabular}{cccc}
+\toprule
+$h$ & 复合梯形 & 复合 Simpson & 复合 4 点 Gauss\\
+\midrule
+0.2     & $2.04\times10^{-3}$ & $1.67\times10^{-5}$ & $8.3\times10^{-13}$\\
+0.1     & $5.12\times10^{-4}$ & $1.07\times10^{-6}$ & $1.0\times10^{-12}$\\
+0.05    & $1.28\times10^{-4}$ & $6.72\times10^{-8}$ & $1.0\times10^{-12}$\\
+0.025   & $3.20\times10^{-5}$ & $4.21\times10^{-9}$ & $1.0\times10^{-12}$\\
+0.0125  & $8.00\times10^{-6}$ & $2.64\times10^{-10}$ & $1.0\times10^{-12}$\\
+拟合斜率 & 1.999 & 3.988 & —（舍入底）\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\caption{数值微分误差（$t_0=0.5$，由特征分解精确解取样）}
+\label{tab:diff}
+\begin{tabular}{ccc}
+\toprule
+$h$ & 向前差分 & 中心差分\\
+\midrule
+0.1     & $1.98\times10^{-2}$ & $1.06\times10^{-3}$\\
+0.05    & $1.01\times10^{-2}$ & $2.63\times10^{-4}$\\
+0.025   & $5.13\times10^{-3}$ & $6.58\times10^{-5}$\\
+0.0125  & $2.58\times10^{-3}$ & $1.65\times10^{-5}$\\
+0.00625 & $1.30\times10^{-3}$ & $4.11\times10^{-6}$\\
+拟合斜率 & 0.984 & 2.001\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig5_quad_diff.pdf}
+\caption{(a) 三种求积规则的误差随步长变化；(b) 向前/中心差分的误差随步长变化。}
+\label{fig:quad}
+\end{figure}
+
+\subsection{误差来源分解与代价}
+把前面结果汇总为误差预算（表~\ref{tab:budget}）。可以看到：在 DC 问题中，离散误差为零，主要误差来源是分解舍入（纯 $\mathrm{FP32}$ 时 $\sim10^{-6}$）与停止容限（残差 $10^{-12}$ 放大后可达 $\sim10^{-6}$）；执行 $\kappa$ 感知 IR 后，二者的贡献都被压到 $10^{-12}$ 以下，剩余为双精度舍入底。在瞬态问题中，时间离散误差（BE 在 $h=0.01$ 时约 $10^{-3}$）远大于线性求解精度（纯 $\mathrm{FP32}$ 约 $7\times10^{-7}$），所以如果只关心波形精度，首先应加密时间步长或提高时间格式阶数；但若要做守恒量校验或高精度参数提取，每步的线性求解仍需 IR 保护。
+
+\begin{table}[H]
+\centering\small
+\caption{误差来源、量级与对应控制手段}
+\label{tab:budget}
+\begin{tabular}{p{3.1cm}p{3.6cm}p{4.2cm}p{3.8cm}}
+\toprule
+误差源 & 本次实验量级 & 判据/控制 & 备注\\
+\midrule
+FP64 舍入 & $\le10^{-14}$ & C1、C2 & 基准\\
+FP32 分解舍入 & $3.8\times10^{-6}$--$6.8\times10^{-6}$ & 需要 IR & 随 $\kappa$、问题结构变化\\
+IR 停止容限（$\tau=10^{-12}$）& 最大 $1.05\times10^{-6}$ & 不满足 C2 & 需 $\kappa$ 感知 $\tau_{\rm eff}$\\
+IR（$\kappa$ 感知）& 中位 $9.0\times10^{-13}$ & 全部通过 & 最多 2 步\\
+稠密最坏情形 $\rho(T)>1$ & 误差发散至 $10^{12}$ & C3 失败 & $\kappa\gtrsim10^8$--$10^9$\\
+时间离散（BE，$h=0.01$ 级）& $10^{-3}$--$10^{-4}$ & C4 阶数检验 & 一阶格式主导波形误差\\
+时间离散（CN/RK4）& $10^{-7}$--$10^{-12}$ & C4 & 二阶/四阶\\
+求积舍入底 & $\sim10^{-12}$ & C5 & 4 点 Gauss 达底\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+最后给出代价对比。表~\ref{tab:timing} 是 CPU 上 $n\times n$ 稠密矩阵一次 LU 分解的计时（每点取 3 次最小值，为避免 BLAS 多线程抖动，该表只作趋势参考）。$\mathrm{FP64}/\mathrm{FP32}$ 时间比从 1.2 到 4.6 不等；$\mathrm{FP32}$ 因子存储量是 $\mathrm{FP64}$ 的一半（每元素 4 B 对 8 B），这与 \texttt{LUspice} 仓库报告的“存储最多减半、分解约 $1.3\times$ 提速、收益高度依赖硬件与带宽”一致。本项目不把速度作为核心结论：在单 CPU、小规模、LAPACK 高度优化环境下，计时噪声很大；真正稳定可复现的收益是存储减半与“精度由残差保证”的算法性质。
+
+\begin{table}[H]
+\centering\small
+\caption{稠密 LU 分解的 CPU 计时（$\mathrm{FP64}/\mathrm{FP32}$ 时间比）}
+\label{tab:timing}
+\begin{tabular}{cccc}
+\toprule
+$n$ & FP32 时间/s & FP64 时间/s & 时间比\\
+\midrule
+128  & $4.31\times10^{-5}$ & $6.65\times10^{-5}$ & 1.54\\
+256  & $1.93\times10^{-4}$ & $2.31\times10^{-4}$ & 1.20\\
+512  & $2.02\times10^{-3}$ & $3.97\times10^{-3}$ & 1.96\\
+1024 & $1.02\times10^{-2}$ & $4.73\times10^{-2}$ & 4.63\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig6_transient_timing.pdf}
+\caption{(a) 瞬态计算中纯 FP32 每步求解与 FP32 LU$+$IR 的波形最大误差随时间；(b) 稠密 LU 分解的 FP64/FP32 时间比（CPU 计时，仅供趋势参考）。}
+\label{fig:transient}
+\end{figure}
+
+\section{回答原问题}
+\label{sec:answer}
+回到背景中提出的问题：\emph{在给定精度下，能否用低精度 LU 加迭代精化替代双精度 LU？} 本文的答案是“有条件地可以”，条件由误差理论与实验共同给出：
+
+\begin{enumerate}[leftmargin=2em,itemsep=2pt]
+\item \textbf{对本题的 RC 链模型，可以。} 在 $n=64$、$\kappa\in[6.7\times10^3,2.4\times10^{11}]$ 的 46 个算例中，$\mathrm{FP32}$ 因子分解 $+\mathrm{FP64}$ 残差 IR 在“$\kappa$ 感知停止容限”下全部同时满足 C1（残差 $\le10^{-12}$）与 C2（前向误差 $\le10^{-6}$），前向误差中位数 $9.0\times10^{-13}$，最多 2 步。纯 $\mathrm{FP32}$ 直接解不满足 C2（最大 $6.8\times10^{-6}$），说明因子精度不是答案，残差与修正才是。
+\item \textbf{停止判据必须与条件数联动。} 只检查残差 $\le10^{-12}$ 会在 $\kappa\ge6.6\times10^6$ 时让前向误差达到 $10^{-6}$ 量级，因为误差界 \eqref{eq:err_bound} 中的 $\kappa$ 会放大残差。判据应使用 $\tau_{\rm eff}=\min(10^{-12},10^{-6}/\kappa_2)$，或在迭代残差不再下降时继续修正；单一步长下多一次修正的代价可以忽略。
+\item \textbf{真正的失效判据是迭代矩阵谱半径，而不是静态 $\kappa$ 阈值。} 一维链上 $\kappa u_{32}$ 虽可达 $1.4\times10^4$，实测 $\rho(T)\sim10^{-6}$，IR 仍快速收敛；稠密随机 SPD 在 $\kappa=10^8$ 仍通过（14 步），在 $\kappa=10^9$ 失败（$\rho(T)=2.15$，误差 $10^{12}$），而此时残差仅 $10^{-9}$。因此工程上应在分解后估计 $\rho(T)$（或用几步 IR 观察残差是否下降），当 $\rho(T)$ 接近或超过 1 时回退到 $\mathrm{FP64}$ 或改用更强的预条件/更高精度因子。
+\item \textbf{对瞬态与导出量，应区分误差的主次。} 当时间步 $h=0.01$、BE 时，时间离散误差约 $10^{-3}$，远大于线性求解误差（纯 FP32 的 $7\times10^{-7}$）。因此若目标是波形，先提高时间格式/减小步长；若目标是高精度积分、守恒量或参数提取，则每步求解应启用 IR，且求积格式应选 Simpson 或 Gauss--Legendre（4 点 Gauss 已达舍入底）。
+\item \textbf{代价与收益。} $\mathrm{FP32}$ 存储减半是确定的；分解时间在 CPU 上测得 1.2--4.6 倍不等，依赖实现与硬件。与 $\kappa$ 感知 IR 的 1--2 次三角回代相比，迭代法（Jacobi/GS 需 $10^4$ 步，CG 需 $n$ 步）在本类问题上不具优势；工程中更有价值的方向是稀疏 LU、分块、GMRES-IR 与硬件带宽，这也是仓库后续工作的方向。
+\end{enumerate}
+
+\noindent\textbf{局限与改进。}（i）模型是一维 SPD 链，带部分主元 LU 增长因子为 1，比实际 MNA 矩阵（含电压源支路、受控源、非对称耦合）温和；结论中的“条件”需在真实网表上重新验证。（ii）规模最大到 $n=256$（DC）与 $n=40$（稠密压力），未做大规模稀疏实验；稀疏 LU 的填充、符号分解和重排序会改变误差与代价。（iii）没有实现 GMRES-IR、Ruiz 缩放、fp16 因子或 GPU 内核，未评估 $(11,64)$ 等更低精度组合；仓库报告 fp16 受值域/下溢限制，需要缩放。（iv）CPU 计时受多线程与缓存影响，只能作量级参考；真实的加速比需要在目标加速器上测。（v）参照解使用高精度 Thomas/稠密 LU，DC 非均匀解在 60 位下可靠，瞬态解由对称特征分解得到，未测非对称情形。
+
+\section{规范与分工}
+\label{sec:team}
+本报告按“k班\,g组（数值分析方向）”提交，成员不超过 6 人；报告得分计入每位成员。提交清单与要求对照见表~\ref{tab:deliver}，分工见表~\ref{tab:team}（提交前请把字母替换为真实姓名与学号）。时间节点：第 14 周周五 20:00 前提交。
+
+\begin{table}[H]
+\centering\small
+\caption{提交物与评分项对照}
+\label{tab:deliver}
+\begin{tabular}{p{4.6cm}p{5.2cm}p{4.6cm}}
+\toprule
+要求 & 本组对应文件 & 状态/说明\\
+\midrule
+报告正文 10--20 页 & \texttt{report/main.tex}，\texttt{report/main.pdf} & 约 15 页，含摘要、六章、附录\\
+LaTeX 源码压缩包与 PDF & \texttt{report/}（含 figures 引用） & 用 xelatex 编译两次；打包脚本见附录\\
+可运行程序与数据文件 & \texttt{code/}、\texttt{data/}、\texttt{figures/} & Python 3 + NumPy/SciPy，约 6 s 全量复现\\
+数值方法与结果复现 & \texttt{code/experiments.py}、\texttt{make\_figures.py} & 固定随机种子；CSV/JSON 为原始输出\\
+结果与误差分析 & 第 5 节、表~\ref{tab:budget} & 前向误差/残差/阶数/边界\\
+6--8 分钟讲解视频 & \texttt{video/}（MP4） & 见 \texttt{video/script.md} 与成片\\
+问题与背景 & 第 1 节、仓库引用 & 两个 GitHub 仓库给定背景\\
+规范与分工 & 本节 & 待填真实姓名/学号\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\caption{小组分工（每人贡献可核查）}
+\label{tab:team}
+\begin{tabular}{p{1.4cm}p{4.2cm}p{6.2cm}}
+\toprule
+成员 & 角色 & 具体工作\\
+\midrule
+成员 A（组长） & 问题建模与统筹 & 确定研究问题、推导节点方程与误差界、统稿\\
+成员 B & 线性代数与程序 & 实现 LU/IR、幂法与反幂法、稠密压力测试\\
+成员 C & 瞬态与积分/微分 & 实现 ODE 时间格式、积分与差分实验\\
+成员 D & 实验与数据 & 运行扫描、生成 CSV/JSON、对照高精度参照解\\
+成员 E & 图表与排版 & 生成 6 组图、LaTeX 排版、编译校验\\
+成员 F & 校验与视频 & 复现校验、整理视频讲稿与录制\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{复现约定。}所有数值实验使用固定种子；文档中的每个数字都可以由 \texttt{data/} 下对应 CSV 直接得到。提交前在干净目录执行附录~\ref{app:files} 的命令，确认 \texttt{main.pdf} 页数在 10--20 页、程序无报错、图与表编号连续。若需替换成员信息，只改 \texttt{main.tex} 的 \texttt{\textbackslash author} 与表~\ref{tab:team} 即可。
+
+\appendix
+\section{程序、数据与复现命令}
+\label{app:files}
+文件结构：
+\begin{lstlisting}[language=]
+NumericalAnalysis/
+  code/    experiments.py  mna.py  make_figures.py
+  data/    eigen_n.csv  kappa_rho.csv  dc_scan.csv  ir_history.csv
+           iter_methods.csv  ode_convergence.csv  diff_convergence.csv
+           quadrature.csv  transient_mp.csv  timing.csv  dense_boundary.csv
+           summary.json
+  figures/ fig1_kappa.pdf  fig2_dc_error.pdf  fig3_iters_boundary.pdf
+           fig4_ode.pdf  fig5_quad_diff.pdf  fig6_transient_timing.pdf
+           （对应 .png 预览）
+  report/  main.tex  main.pdf
+  video/   script.md  slides/  video.mp4
+\end{lstlisting}
+复现：
+\begin{lstlisting}[language=bash]
+cd code
+python3 experiments.py        # 约 6 s，生成 data/*.csv 与 summary.json
+python3 make_figures.py       # 生成 figures/*.pdf 与 *.png
+cd ../report
+xelatex main.tex && xelatex main.tex   # 需要 ctex、Noto CJK 字体
+\end{lstlisting}
+依赖：Python 3.12、NumPy 2.4.4、SciPy 1.18.0、mpmath 1.2.1、Matplotlib 3.11；LaTeX 使用 \texttt{ctexart} 与 \texttt{xelatex}。程序的核心结构见附录代码清单。
+
+\begin{lstlisting}[language=Python,caption={混合精度 LU-IR 的核心实现（节选）},label={alg:ir}]
+def lu_ir(A, b, dtype=np.float32, tol=1e-12, maxit=50):
+    Ad = A.astype(np.float64)
+    lu = lu_factor(A.astype(dtype))           # FP32 因子分解
+    lu64 = (lu[0].astype(np.float64), lu[1])  # FP32 存储值 -> FP64 回代
+    x = np.zeros_like(b, dtype=np.float64)
+    for k in range(maxit):
+        r = b - Ad @ x                         # FP64 残差
+        rn = norm(r,inf)/(norm(Ad,inf)*norm(x,inf)+norm(b,inf))
+        if rn <= tol: break
+        x = x + lu_solve(lu64, r)              # FP64 修正
+    return x, k
+\end{lstlisting}
+
+\section{误差分析要点}
+\begin{itemize}[leftmargin=2em,itemsep=1pt]
+\item 残差与误差的关系：$\norm{e}\le\norm{A^{-1}}\norm{r}\le\norm{A^{-1}}\norm{r}$，相对形式为 $\norm{e}/\norm{x}\lesssim\kappa(A)\norm{r}/(\norm{A}\norm{x})$；这解释了为什么必须同时监控前向误差与残差。
+\item 停止容限：式 \eqref{eq:kaware} 是以最坏情形上界为依据的保守取法；实际实现中可在每次修正后检查 $\norm{x_{k+1}-x_k}$ 是否已低于目标，或直接比较残差是否继续下降。
+\item 为何一维链上 IR 这么好：$G$ 为三对角 SPD，部分主元 LU 的增长因子为 1；因子在 $\mathrm{FP32}$ 下几乎无放大，$T=I-M^{-1}A$ 的谱半径很小；但这不可外推到一般非对称/不定 MNA 矩阵，必须按 $\rho(T)$ 判定。
+\item 参照解精度：均匀解析式是闭式，非均匀 DC 用 60 位 Thomas，稠密压力测试用 80 位 LU；参照解的误差远小于被考察误差，因此表中前向误差可信。
+\end{itemize}
+
+\begin{thebibliography}{99}
+\bibitem{higham} N. J. Higham, \emph{Accuracy and Stability of Numerical Algorithms}, 2nd ed. SIAM, 2002.
+\bibitem{carson} J. Carson, N. J. Higham, “A New Analysis of Iterative Refinement and Its Application to Accurate Solution of Ill-Conditioned Sparse Linear Systems,” \emph{SIAM J. Sci. Comput.}, 39(6): A2834--A2856, 2017.
+\bibitem{mix} N. J. Higham, T. Mary, “Mixed Precision Algorithms in Numerical Linear Algebra,” \emph{Acta Numerica}, 31: 347--414, 2022.
+\bibitem{trefethen} L. N. Trefethen, D. Bau, \emph{Numerical Linear Algebra}, SIAM, 1997.
+\bibitem{butcher} J. C. Butcher, \emph{Numerical Methods for Ordinary Differential Equations}, 3rd ed. Wiley, 2016.
+\bibitem{burden} R. L. Burden, J. D. Faires, \emph{Numerical Analysis}, 9th ed. Brooks/Cole, 2011.
+\bibitem{spice} L. W. Nagel, “SPICE2: A Computer Program to Simulate Semiconductor Circuits,” ERL Memo M520, UC Berkeley, 1975.
+\bibitem{luspice} gravity-wh, \texttt{LUspice}: 稀疏 LU 分解的 FP32/FP64 混合精度实现与实测, GitHub 仓库, \url{https://github.com/gravity-wh/LUspice}.
+\bibitem{mixng} gravity-wh, \texttt{Mixed\_ngspice}: FP32 Mixed-Precision Ngspice for Analog Sizing, GitHub 仓库, \url{https://github.com/gravity-wh/Mixed_ngspice}.
+\end{thebibliography}
+
+\end{document}

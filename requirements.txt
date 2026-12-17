@@ -1,0 +1,7 @@
+numpy>=2.0
+scipy>=1.10
+matplotlib>=3.8
+mpmath>=1.2
+pillow>=10
+# 仅重做视频配音时需要：
+# edge-tts>=6.1

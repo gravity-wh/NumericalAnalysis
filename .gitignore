@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# LaTeX
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/*.synctex.gz
+report/*.fls
+report/*.fdb_latexmk
+report/*.bbl
+report/*.blg
+
+# 本地打包/中间文件
+video/seg_*.mp4
+video/concat.txt
+video/audio/*.mp3
+video/audio/*.srt
+video/slides/*.png
+.DS_Store
